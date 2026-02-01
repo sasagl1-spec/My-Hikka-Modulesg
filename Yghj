@@ -1,0 +1,249 @@
+# meta developer: @your_username
+# meta pic: https://img.icons8.com/color/48/000000/send-mass-email.png
+# meta description: Модуль рассылки сообщений в чатах
+# scope: hikka_only
+# scope: hikka_min 1.6.0
+
+import asyncio
+import time
+from datetime import datetime, timedelta
+from .. import loader, utils
+import logging
+
+logger = logging.getLogger(__name__)
+
+@loader.tds
+class SpamMod(loader.Module):
+    """Модуль рассылки сообщений в чатах"""
+    
+    strings = {
+        "name": "SpamMod",
+        "help": "📨 <b>Модуль рассылки</b>\n\n"
+                "<b>Команды:</b>\n"
+                ".spm <время_мин> <количество> <текст> - Начать рассылку\n"
+                ".spmstop - Остановить рассылку\n"
+                ".spmstatus - Статус рассылки\n"
+                ".spmtest - Тестовая отправка\n"
+                ".spmlist - Список активных рассылок\n"
+                ".spmclear - Очистить все рассылки",
+        "started": "✅ <b>Рассылка запущена!</b>\n"
+                   "⏱ <b>Интервал:</b> {} сек\n"
+                   "📊 <b>Количество:</b> {}\n"
+                   "💬 <b>Текст:</b> {}",
+        "stopped": "⏹️ <b>Рассылка остановлена</b>",
+        "no_args": "❌ <b>Недостаточно аргументов</b>\n"
+                   "Формат: .spm <время_мин> <количество> <текст>",
+        "invalid_args": "❌ <b>Неверные аргументы</b>\n"
+                        "Время и количество должны быть числами",
+        "already_running": "⚠️ <b>Рассылка уже запущена</b>\n"
+                           "Используйте .spmstop для остановки",
+        "not_running": "📭 <b>Нет активных рассылок</b>",
+        "status": "📊 <b>Статус рассылки:</b>\n"
+                  "🔄 <b>Состояние:</b> {}\n"
+                  "⏱ <b>Интервал:</b> {} сек\n"
+                  "📤 <b>Отправлено:</b> {}/{}\n"
+                  "⏰ <b>Следующая отправка:</b> через {} сек",
+        "test_sent": "🧪 <b>Тестовое сообщение отправлено</b>",
+        "list_active": "📋 <b>Активные рассылки:</b>\n{}",
+        "no_active": "📭 <b>Нет активных рассылок</b>",
+        "cleared": "🗑️ <b>Все рассылки очищены</b>",
+        "error": "❌ <b>Ошибка:</b> {}"
+    }
+    
+    def __init__(self):
+        self.tasks = {}
+        self.task_counter = 0
+        self.task_data = {}
+        
+    async def client_ready(self, client, db):
+        self.client = client
+        self.db = db
+        logger.info("SpamMod загружен")
+    
+    @loader.command(
+        ru_doc="<время_мин> <количество> <текст> - Начать рассылку",
+        en_doc="<time_min> <count> <text> - Start spam"
+    )
+    async def spmcmd(self, message):
+        """Начать рассылку"""
+        args = utils.get_args(message)
+        
+        if len(args) < 3:
+            await utils.answer(message, self.strings("no_args"))
+            return
+        
+        try:
+            interval_min = float(args[0])
+            count = int(args[1])
+            text = " ".join(args[2:])
+            
+            if interval_min <= 0 or count <= 0:
+                await utils.answer(message, "❌ Время и количество должны быть больше 0")
+                return
+            
+            # Конвертируем минуты в секунды
+            interval_sec = interval_min * 60
+            
+            # Проверяем реплай
+            reply = await message.get_reply_message()
+            if reply and reply.media:
+                # Если есть реплай с медиа
+                media = reply.media
+                caption = text if text else reply.text
+            else:
+                media = None
+                caption = text
+            
+            # Получаем текущий чат
+            chat = await message.get_chat()
+            
+            # Создаем задачу
+            task_id = self.task_counter
+            self.task_counter += 1
+            
+            task_data = {
+                "id": task_id,
+                "chat_id": chat.id,
+                "chat_title": chat.title if hasattr(chat, 'title') else f"ID: {chat.id}",
+                "text": caption,
+                "media": media,
+                "interval": interval_sec,
+                "count": count,
+                "sent": 0,
+                "running": True,
+                "start_time": time.time()
+            }
+            
+            self.task_data[task_id] = task_data
+            
+            # Запускаем задачу
+            task = asyncio.create_task(self._spam_task(task_id))
+            self.tasks[task_id] = task
+            
+            await utils.answer(
+                message,
+                self.strings("started").format(
+                    interval_sec,
+                    count,
+                    caption[:100] + "..." if len(caption) > 100 else caption
+                )
+            )
+            
+            logger.info(f"Рассылка запущена в чате {chat.id}")
+            
+        except ValueError:
+            await utils.answer(message, self.strings("invalid_args"))
+        except Exception as e:
+            await utils.answer(message, self.strings("error").format(str(e)))
+    
+    @loader.command(
+        ru_doc="Остановить рассылку в текущем чате",
+        en_doc="Stop spam in current chat"
+    )
+    async def spmstopcmd(self, message):
+        """Остановить рассылку"""
+        chat = await message.get_chat()
+        
+        stopped_count = 0
+        for task_id, task_data in list(self.task_data.items()):
+            if task_data["chat_id"] == chat.id and task_data["running"]:
+                task_data["running"] = False
+                if task_id in self.tasks:
+                    self.tasks[task_id].cancel()
+                    del self.tasks[task_id]
+                stopped_count += 1
+        
+        if stopped_count > 0:
+            await utils.answer(message, f"⏹️ <b>Остановлено рассылок:</b> {stopped_count}")
+        else:
+            await utils.answer(message, self.strings("not_running"))
+    
+    @loader.command(
+        ru_doc="Статус рассылки в текущем чате",
+        en_doc="Spam status in current chat"
+    )
+    async def spmstatuscmd(self, message):
+        """Статус рассылки"""
+        chat = await message.get_chat()
+        
+        active_tasks = []
+        for task_data in self.task_data.values():
+            if task_data["chat_id"] == chat.id and task_data["running"]:
+                active_tasks.append(task_data)
+        
+        if not active_tasks:
+            await utils.answer(message, self.strings("not_running"))
+            return
+        
+        status_text = ""
+        for i, task in enumerate(active_tasks, 1):
+            time_left = max(0, task["interval"] - (time.time() - task.get("last_sent", task["start_time"])))
+            
+            status_text += (
+                f"<b>Рассылка #{i}:</b>\n"
+                f"  📊 <b>Прогресс:</b> {task['sent']}/{task['count']}\n"
+                f"  ⏱ <b>Интервал:</b> {task['interval']} сек\n"
+                f"  ⏰ <b>Следующая:</b> через {int(time_left)} сек\n"
+            )
+        
+        await utils.answer(message, f"📊 <b>Статус рассылок:</b>\n{status_text}")
+    
+    @loader.command(
+        ru_doc="Тестовая отправка",
+        en_doc="Test send"
+    )
+    async def spmtestcmd(self, message):
+        """Тестовая отправка"""
+        try:
+            args = utils.get_args_raw(message)
+            
+            reply = await message.get_reply_message()
+            if reply:
+                if reply.media:
+                    await reply.forward_to(await message.get_chat())
+                else:
+                    text = args if args else reply.text
+                    await self.client.send_message(
+                        await message.get_chat(),
+                        text or "Тестовое сообщение"
+                    )
+            else:
+                await self.client.send_message(
+                    await message.get_chat(),
+                    args or "Тестовое сообщение"
+                )
+            
+            await utils.answer(message, self.strings("test_sent"))
+            
+        except Exception as e:
+            await utils.answer(message, self.strings("error").format(str(e)))
+    
+    @loader.command(
+        ru_doc="Список всех активных рассылок",
+        en_doc="List all active spams"
+    )
+    async def spmlistcmd(self, message):
+        """Список рассылок"""
+        active_tasks = [t for t in self.task_data.values() if t["running"]]
+        
+        if not active_tasks:
+            await utils.answer(message, self.strings("no_active"))
+            return
+        
+        list_text = ""
+        for i, task in enumerate(active_tasks, 1):
+            list_text += (
+                f"<b>{i}. Чат:</b> {task['chat_title']}\n"
+                f"   📊 <b>Прогресс:</b> {task['sent']}/{task['count']}\n"
+                f"   ⏱ <b>Интервал:</b> {task['interval']} сек\n"
+                f"   💬 <b>Текст:</b> {task['text'][:50]}...\n\n"
+            )
+        
+        await utils.answer(
+            message,
+            self.strings("list_active").format(list_text)
+        )
+    
+    @loader.command(
+        ru_doc="Очистить все рассылки",
+        en_doc="Clear all spams"
